@@ -1,0 +1,64 @@
+{
+  "fold": [
+    {"input": "audit\u2010design", "expected": "audit-design"},
+    {"input": "audit\u2011design", "expected": "audit-design"},
+    {"input": "audit\u2012design", "expected": "audit-design"},
+    {"input": "audit\u2013design", "expected": "audit-design"},
+    {"input": "audit\u2014design", "expected": "audit-design"},
+    {"input": "audit\u2212design", "expected": "audit-design"},
+    {"input": "audit_design", "expected": "audit-design"},
+    {"input": "AUDIT-DESIGN", "expected": "audit-design"},
+    {"input": "\uff21\uff35\uff24\uff29\uff34", "expected": "audit"}
+  ],
+  "route": [
+    {
+      "message": "/skill",
+      "skills": ["audit-design"],
+      "kind": "notice",
+      "trigger": "list",
+      "skill": null
+    },
+    {
+      "message": "/skills",
+      "skills": ["audit-design"],
+      "kind": "notice",
+      "trigger": "list",
+      "skill": null
+    },
+    {
+      "message": "/skill audit-design x",
+      "skills": ["audit-design"],
+      "kind": "routed",
+      "trigger": "skill",
+      "skill": "audit-design"
+    },
+    {
+      "message": "/audit-design x",
+      "skills": ["audit-design"],
+      "kind": "routed",
+      "trigger": "alias",
+      "skill": "audit-design"
+    },
+    {
+      "message": "/audit\u2014design x",
+      "skills": ["audit-design"],
+      "kind": "routed",
+      "trigger": "alias",
+      "skill": "audit-design"
+    },
+    {
+      "message": "/skill nope",
+      "skills": ["audit-design"],
+      "kind": "notice",
+      "trigger": "skill",
+      "skill": null
+    },
+    {
+      "message": "/usr/bin is missing",
+      "skills": ["audit-design"],
+      "kind": "none",
+      "trigger": "",
+      "skill": null
+    }
+  ]
+}
