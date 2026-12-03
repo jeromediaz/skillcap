@@ -1,11 +1,10 @@
-"""The shape of a skill note, shared by the run-time loader and the lint tool.
+"""Parse and lint SKILL.md text.
 
-A skill is SKILL.md text in a note: a leading YAML block with ``name`` and
-``description`` and an optional ``input`` (``image`` or ``text``), a
-``## Brief`` part and any number of ``## <section>`` parts. Run time truncates
-to the caps below (and logs it); the lint reports the same overruns before a
-run so the author can fix them. The vocabulary of the optional ``run_on`` key
-is injected by the host application as ``run_on_surfaces``.
+A skill is a leading YAML block with ``name`` and ``description`` followed by
+free Markdown (the agentskills.io format). :class:`SkillRules` can add a
+stricter dialect for small models: a mandatory ``## Brief``, size caps on the
+brief and each ``## <section>`` (run time truncates, the lint reports the
+overrun first), and the optional ``input`` and ``run_on`` keys.
 """
 
 from __future__ import annotations
@@ -30,11 +29,19 @@ WHOLE_MAX_CHARS = 8000
 SKILL_INPUT_KINDS = ("image", "text")
 #: The input kind a run assumes when ``input`` is missing, empty or unknown.
 SKILL_INPUT_DEFAULT: str = "image"
+#: Longest standard ``name``, in characters.
+NAME_MAX_CHARS = 64
+#: Longest standard ``description``, in characters.
+DESCRIPTION_MAX_CHARS = 1024
+#: Longest standard ``compatibility``, in characters.
+COMPATIBILITY_MAX_CHARS = 500
 
 BRIEF_HEADING = "brief"
 _SECTION_RE = re.compile(r"^##\s+(\S.*?)\s*$")
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
 _WIKILINK_RE = re.compile(r"\[\[[^\[\]\n]+\]\]")
+# Lowercase letters and digits, with single hyphens only between them.
+_NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
 @dataclass(frozen=True)
@@ -45,6 +52,24 @@ class ParsedSkill:
     sections: dict[str, str] = field(default_factory=dict)
     input_kind: str = SKILL_INPUT_DEFAULT
     run_on: tuple[str, ...] = ()
+    #: The whole body after the front matter, never capped.
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class SkillRules:
+    """The lint and parse rules of one dialect of the skill format."""
+
+    spec_names: bool = True
+    require_brief: bool = False
+    caps: bool = False
+    wikilinks: bool = False
+    input_kinds: tuple[str, ...] = ()
+    run_on_surfaces: tuple[str, ...] = ()
+
+
+#: The rules of the standard SKILL.md format (agentskills.io specification).
+STANDARD_SKILL_RULES = SkillRules()
 
 
 def skill_parts(
@@ -89,6 +114,23 @@ def _issue(code: str, severity: str, message: str, **extra: Any) -> dict[str, An
     return {"code": code, "severity": severity, "message": message, **extra}
 
 
+def _name_rule(value: str) -> str | None:
+    """Why *value* is not a valid standard skill name, or ``None``."""
+    if len(value) > NAME_MAX_CHARS:
+        return f"it is {len(value)} characters; the limit is {NAME_MAX_CHARS}"
+    if not value:
+        return "it is empty"
+    if value.startswith("-"):
+        return "it starts with a hyphen"
+    if value.endswith("-"):
+        return "it ends with a hyphen"
+    if "--" in value:
+        return "it contains two consecutive hyphens"
+    if not _NAME_RE.fullmatch(value):
+        return "only lowercase letters, digits and hyphens are allowed"
+    return None
+
+
 def _normalise_run_on(
     raw: Any, *, run_on_surfaces: Iterable[str] = ()
 ) -> tuple[tuple[str, ...], list[str]]:
@@ -118,19 +160,15 @@ def parse_run_on(raw: Any, *, run_on_surfaces: Iterable[str] = ()) -> tuple[str,
     return _normalise_run_on(raw, run_on_surfaces=run_on_surfaces)[0]
 
 
-def text_issues(
-    body: str,
-    frontmatter: Iterable[Any] | None = None,
-    *,
-    run_on_surfaces: Iterable[str] = (),
+def _front_matter_issues(
+    front: dict[str, Any], rules: SkillRules
 ) -> list[dict[str, Any]]:
-    """The lint issues that need only the note's text: missing name,
-    description or brief, an oversized brief, section or whole note, and
-    wikilinks. Checks that need a database (slug, duplicate name, diagrams)
-    live in the host application; the offline skill harness runs just these."""
-    front, parts = skill_parts(body, frontmatter)
+    """The issues of the front matter keys: ``name``, ``description``,
+    ``compatibility`` and ``input``."""
     issues: list[dict[str, Any]] = []
-    if not str(front.get("name") or "").strip():
+    name = str(front.get("name") or "").strip()
+    description = str(front.get("description") or "").strip()
+    if not name:
         issues.append(
             _issue(
                 "missing_name",
@@ -138,45 +176,86 @@ def text_issues(
                 "The front matter has no `name`: the loader ignores the note.",
             )
         )
-    if not str(front.get("description") or "").strip():
+    elif rules.spec_names:
+        reason = _name_rule(name)
+        if reason:
+            issues.append(
+                _issue(
+                    "invalid_name",
+                    "error",
+                    f"The `name` {name!r} is not valid: {reason}.",
+                )
+            )
+    if not description:
         issues.append(
             _issue(
                 "missing_description",
-                "warning",
+                "error" if rules.spec_names else "warning",
                 "The front matter has no `description`.",
             )
         )
+    elif rules.spec_names and len(description) > DESCRIPTION_MAX_CHARS:
+        issues.append(
+            _issue(
+                "description_too_long",
+                "error",
+                f"`description` is {len(description)} characters; the limit is "
+                f"{DESCRIPTION_MAX_CHARS}.",
+            )
+        )
+    compatibility = str(front.get("compatibility") or "").strip()
+    if (
+        rules.spec_names
+        and compatibility
+        and len(compatibility) > COMPATIBILITY_MAX_CHARS
+    ):
+        issues.append(
+            _issue(
+                "compatibility_too_long",
+                "error",
+                f"`compatibility` is {len(compatibility)} characters; the limit "
+                f"is {COMPATIBILITY_MAX_CHARS}.",
+            )
+        )
+    input_kinds = rules.input_kinds
     raw_input = str(front.get("input") or "").strip()
-    if raw_input and raw_input.lower() not in SKILL_INPUT_KINDS:
+    if input_kinds and raw_input and raw_input.lower() not in input_kinds:
         issues.append(
             _issue(
                 "unknown_input_kind",
                 "warning",
                 f"`input` is {raw_input!r}; valid kinds are "
-                f"{', '.join(SKILL_INPUT_KINDS)}. A run treats the skill as an "
+                f"{', '.join(input_kinds)}. A run treats the skill as an "
                 "image skill.",
             )
         )
-    surfaces = tuple(run_on_surfaces)
+    return issues
+
+
+def _run_on_issue(front: dict[str, Any], rules: SkillRules) -> dict[str, Any] | None:
+    """The ``unknown_run_on`` warning for the note's ``run_on`` value."""
+    surfaces = rules.run_on_surfaces
     _known, dropped = _normalise_run_on(front.get("run_on"), run_on_surfaces=surfaces)
-    if dropped:
-        valid = (
-            f"valid surfaces are {', '.join(surfaces)}."
-            if surfaces
-            else "no run_on surfaces are configured."
-        )
-        issues.append(
-            _issue(
-                "unknown_run_on",
-                "warning",
-                f"`run_on` has {', '.join(repr(value) for value in dropped)}; " + valid,
-            )
-        )
-    brief = next(
-        (text for heading, text in parts.items() if heading.lower() == BRIEF_HEADING),
-        None,
+    if not dropped:
+        return None
+    valid = (
+        f"valid surfaces are {', '.join(surfaces)}."
+        if surfaces
+        else "no run_on surfaces are configured."
     )
-    if brief is None or not brief.strip():
+    return _issue(
+        "unknown_run_on",
+        "warning",
+        f"`run_on` has {', '.join(repr(value) for value in dropped)}; " + valid,
+    )
+
+
+def _size_issues(
+    body: str, parts: dict[str, str], brief: str | None, rules: SkillRules
+) -> list[dict[str, Any]]:
+    """The issues of an oversized brief, section or whole note."""
+    issues: list[dict[str, Any]] = []
+    if rules.require_brief and not (brief or "").strip():
         issues.append(
             _issue(
                 "missing_brief",
@@ -184,7 +263,7 @@ def text_issues(
                 "There is no non-empty `## Brief`: nothing would be added to the prompt.",
             )
         )
-    elif len(brief.strip()) > BRIEF_MAX_CHARS:
+    elif rules.caps and brief and len(brief.strip()) > BRIEF_MAX_CHARS:
         issues.append(
             _issue(
                 "brief_too_long",
@@ -193,6 +272,8 @@ def text_issues(
                 f"only the first {BRIEF_MAX_CHARS}.",
             )
         )
+    if not rules.caps:
+        return issues
     for heading, text in parts.items():
         if heading.lower() != BRIEF_HEADING and len(text.strip()) > SECTION_MAX_CHARS:
             issues.append(
@@ -212,16 +293,40 @@ def text_issues(
                 f"The note is {len(body)} characters; keep a skill under {WHOLE_MAX_CHARS}.",
             )
         )
-    issues.extend(
-        _issue(
-            "wikilink",
-            "error",
-            "A [[wikilink]] outside a code fence: renaming that note would "
-            "rewrite this skill.",
-            line=line,
-        )
-        for line in wikilink_lines(body)
+    return issues
+
+
+def text_issues(
+    body: str,
+    frontmatter: Iterable[Any] | None = None,
+    *,
+    rules: SkillRules = STANDARD_SKILL_RULES,
+) -> list[dict[str, Any]]:
+    """The lint issues that need only the note's text: missing name,
+    description or brief, an oversized brief, section or whole note, and
+    wikilinks. Checks that need a database (slug, duplicate name, diagrams)
+    live in the host application; the offline skill harness runs just these."""
+    front, parts = skill_parts(body, frontmatter)
+    brief = next(
+        (text for heading, text in parts.items() if heading.lower() == BRIEF_HEADING),
+        None,
     )
+    issues = _front_matter_issues(front, rules)
+    run_on = _run_on_issue(front, rules)
+    if run_on:
+        issues.append(run_on)
+    issues.extend(_size_issues(body, parts, brief, rules))
+    if rules.wikilinks:
+        issues.extend(
+            _issue(
+                "wikilink",
+                "error",
+                "A [[wikilink]] outside a code fence: renaming that note would "
+                "rewrite this skill.",
+                line=line,
+            )
+            for line in wikilink_lines(body)
+        )
     return issues
 
 
@@ -239,11 +344,14 @@ def parse_skill_body(
     body: str,
     frontmatter: Iterable[Any] | None = None,
     *,
-    run_on_surfaces: Iterable[str] = (),
+    rules: SkillRules = STANDARD_SKILL_RULES,
 ) -> ParsedSkill | None:
-    """The skill held by a note's *body* and *frontmatter* entries, capped, or
-    ``None`` without a ``name``."""
+    """The skill held by a note's *body* and *frontmatter* entries, capped
+    when ``rules.caps``, or ``None`` without a ``name``."""
     front, parts = skill_parts(body, frontmatter)
+    # The raw text after the front matter block: a standard skill's
+    # instructions are plain body text, not ``## `` sections.
+    _front, rest = parse_frontmatter(body)
     name = str(front.get("name") or "").strip()
     if not name:
         return None
@@ -251,10 +359,16 @@ def parse_skill_body(
     sections: dict[str, str] = {}
     for heading, text in parts.items():
         if heading.lower() == BRIEF_HEADING:
-            brief = _cap(text, BRIEF_MAX_CHARS, f"{name!r} brief")
+            brief = (
+                _cap(text, BRIEF_MAX_CHARS, f"{name!r} brief")
+                if rules.caps
+                else text.strip()
+            )
         else:
-            sections[heading] = _cap(
-                text, SECTION_MAX_CHARS, f"{name!r} section {heading!r}"
+            sections[heading] = (
+                _cap(text, SECTION_MAX_CHARS, f"{name!r} section {heading!r}")
+                if rules.caps
+                else text.strip()
             )
     kind = str(front.get("input") or "").strip().lower()
     return ParsedSkill(
@@ -262,6 +376,11 @@ def parse_skill_body(
         description=str(front.get("description") or "").strip(),
         brief=brief,
         sections=sections,
-        input_kind=kind if kind in SKILL_INPUT_KINDS else SKILL_INPUT_DEFAULT,
-        run_on=parse_run_on(front.get("run_on"), run_on_surfaces=run_on_surfaces),
+        input_kind=(
+            kind
+            if kind in (rules.input_kinds or SKILL_INPUT_KINDS)
+            else SKILL_INPUT_DEFAULT
+        ),
+        run_on=parse_run_on(front.get("run_on"), run_on_surfaces=rules.run_on_surfaces),
+        text=rest.strip(),
     )
