@@ -10,7 +10,7 @@ where = ["src"]
 
 [project]
 name = "skillcap"
-version = "0.0.1"
+version = "0.1.0"
 authors = [
   { name="Jérôme DIAZ", email="jerome_diaz@me.com" },
 ]
